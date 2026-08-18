@@ -1,0 +1,14 @@
+# Binaries
+*.exe
+*.exe~
+*.dll
+*.so
+*.dylib
+mc-scanner
+motd
+dist/
+
+# Test output & hits
+hits.txt
+*.out
+*.test
