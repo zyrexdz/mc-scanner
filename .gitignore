@@ -4,8 +4,8 @@
 *.dll
 *.so
 *.dylib
-mc-scanner
-motd
+/mc-scanner
+/motd
 dist/
 
 # Test output & hits
