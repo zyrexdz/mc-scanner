@@ -2,653 +2,743 @@ package main
 
 import (
 	"bufio"
-	"bytes"
-	"encoding/binary"
+	"context"
+	"encoding/csv"
 	"encoding/json"
+	"errors"
+	"flag"
 	"fmt"
 	"io"
 	"log"
-	"net"
 	"net/http"
 	"os"
-	"regexp"
+	"os/signal"
 	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
+	"syscall"
 	"time"
+
+	"github.com/zyrexdz/mc-scanner/internal/mc"
 )
 
 const (
-	bufferSize  = 1428
-	timeoutMs   = 1500
-	defaultPort = 25565
-	maxPlayers  = 1000
+	defaultPort      = 25565
+	defaultThreads   = 200
+	maxThreads       = 20000
+	defaultTimeoutMs = 1500
+	minTimeoutMs     = 100
+	maxTimeoutMs     = 60000
+	jobQueueSize     = 1 << 16
 )
 
-var webhookURL = os.Getenv("DISCORD_WEBHOOK_URL")
-
-var webhookClient = &http.Client{
-	Timeout: 10 * time.Second,
-}
-
-var bufPool = sync.Pool{
-	New: func() interface{} {
-		b := make([]byte, bufferSize)
-		return &b
-	},
-}
-
-var ispCache sync.Map
-
-var legacyBufPool = sync.Pool{
-	New: func() interface{} {
-		b := make([]byte, 2048)
-		return &b
-	},
-}
-
-var hsPool = sync.Pool{
-	New: func() interface{} {
-		return new(bytes.Buffer)
-	},
-}
-
-type ErrorType int
-
-const (
-	ErrAddressParse ErrorType = iota
-	ErrIO
-	ErrMalformedResponse
-	ErrTimeout
-	ErrServerOptOut
+var (
+	version   = "dev"
+	commit    = "none"
+	buildDate = "unknown"
 )
-
-type ServerType int
-
-const (
-	ServerJava ServerType = iota
-	ServerNeoForge
-	ServerLexForge
-	ServerPaper
-	ServerSpigot
-	ServerBukkit
-	ServerPurpur
-	ServerFolia
-	ServerPufferfish
-	ServerVelocity
-	ServerLeaves
-	ServerWaterfall
-	ServerBungeeCord
-	ServerThermos
-	ServerVanilla
-)
-
-type Player struct {
-	Name string `json:"name"`
-}
-
-type ServerInfo struct {
-	VersionName   string   `json:"version_name"`
-	Protocol      int      `json:"protocol"`
-	MaxPlayers    int      `json:"max_players"`
-	OnlinePlayers int      `json:"online_players"`
-	Players       []Player `json:"players"`
-	PlayerCount   int      `json:"player_count"`
-	MOTD          string   `json:"motd"`
-	ServerType    ServerType
-	Software      string
-	Favicon       string `json:"favicon"`
-	ISP           string
-}
-
-type ThreadData struct {
-	OutputFile    *os.File
-	MinPlayers    int
-	Keywords      []string
-	PrintMutex    *sync.Mutex
-	TargetServers map[ServerType]bool
-	SendWebhook   bool
-	VersionRange  string
-}
 
 type ScanJob struct {
 	IP   uint32
 	Port int
 }
 
-var (
-	totalScanned int64
-	totalFound   int64
-	totalToScan  int64
-	printMutex   sync.Mutex
-)
+type Options struct {
+	Mode         string
+	InputFile    string
+	OutputFile   string
+	Threads      int
+	MinPlayers   int
+	VersionRange mc.VersionRange
+	ServerTypes  map[mc.ServerType]struct{}
+	Keywords     []string
+	PortStart    int
+	PortEnd      int
+	Timeout      time.Duration
+	Protocol     int
+	Hostname     string
+	SendWebhook  bool
+	WebhookURL   string
+	LookupISP    bool
+	NoProgress   bool
+}
 
-func serverTypeToString(t ServerType) string {
-	switch t {
-	case ServerNeoForge:
-		return "NeoForge"
-	case ServerLexForge:
-		return "LexForge"
-	case ServerPaper:
-		return "Paper"
-	case ServerSpigot:
-		return "Spigot"
-	case ServerBukkit:
-		return "Bukkit"
-	case ServerPurpur:
-		return "Purpur"
-	case ServerFolia:
-		return "Folia"
-	case ServerPufferfish:
-		return "Pufferfish"
-	case ServerVelocity:
-		return "Velocity"
-	case ServerLeaves:
-		return "Leaves"
-	case ServerWaterfall:
-		return "Waterfall"
-	case ServerBungeeCord:
-		return "BungeeCord"
-	case ServerThermos:
-		return "Thermos"
-	case ServerVanilla:
-		return "Vanilla"
-	default:
-		return "Java"
+func main() {
+	if err := run(os.Args[1:]); err != nil {
+		log.Printf("error: %v", err)
+		os.Exit(1)
 	}
 }
 
-func stringToServerType(s string) ServerType {
-	switch strings.ToLower(s) {
-	case "neoforge":
-		return ServerNeoForge
-	case "lexforge":
-		return ServerLexForge
-	case "paper":
-		return ServerPaper
-	case "spigot":
-		return ServerSpigot
-	case "bukkit":
-		return ServerBukkit
-	case "purpur":
-		return ServerPurpur
-	case "folia":
-		return ServerFolia
-	case "pufferfish":
-		return ServerPufferfish
-	case "velocity":
-		return ServerVelocity
-	case "leaves":
-		return ServerLeaves
-	case "waterfall":
-		return ServerWaterfall
-	case "bungeecord":
-		return ServerBungeeCord
-	case "thermos":
-		return ServerThermos
-	case "vanilla":
-		return ServerVanilla
-	default:
-		return ServerJava
+func run(args []string) error {
+	opts, err := parseArgs(args)
+	if err != nil {
+		if errors.Is(err, flag.ErrHelp) {
+			return nil
+		}
+		return err
 	}
+	return execute(opts)
 }
 
-func detectServerType(versionName, motd string) ServerType {
-	terms := []struct {
-		term string
-		t    ServerType
-	}{
-		{"Paper", ServerPaper},
-		{"Spigot", ServerSpigot},
-		{"Bukkit", ServerBukkit},
-		{"Purpur", ServerPurpur},
-		{"Folia", ServerFolia},
-		{"Pufferfish", ServerPufferfish},
-		{"Velocity", ServerVelocity},
-		{"Leaves", ServerLeaves},
-		{"Waterfall", ServerWaterfall},
-		{"BungeeCord", ServerBungeeCord},
-		{"Thermos", ServerThermos},
-		{"NeoForge", ServerNeoForge},
-		{"LexForge", ServerLexForge},
+func usage(w io.Writer) {
+	fmt.Fprintf(w, "mc-scanner - Minecraft server scanner\n\n")
+	fmt.Fprintf(w, "Usage:\n")
+	fmt.Fprintf(w, "  mc-scanner cidr     [flags] <cidr_file>\n")
+	fmt.Fprintf(w, "  mc-scanner masscan  [flags] <masscan_file>\n")
+	fmt.Fprintf(w, "  mc-scanner pipe     [flags]            (reads masscan output from stdin)\n\n")
+	fmt.Fprintf(w, "Flags:\n")
+	fmt.Fprintf(w, "  -o string         output CSV file (default \"hits.csv\")\n")
+	fmt.Fprintf(w, "  -t int            concurrent workers (1-%d, default %d)\n", maxThreads, defaultThreads)
+	fmt.Fprintf(w, "  -p range          port range, e.g. 25565 or 25565-25575 (cidr mode, default 25565)\n")
+	fmt.Fprintf(w, "  -min int          minimum online players (default 0)\n")
+	fmt.Fprintf(w, "  -version range    version filter: all, 1.20.4, 1.20-1.21, latest (default all)\n")
+	fmt.Fprintf(w, "  -software list    comma separated server types, or all (default all)\n")
+	fmt.Fprintf(w, "  -keywords file    file with one MOTD keyword per line\n")
+	fmt.Fprintf(w, "  -timeout ms       connection timeout in milliseconds (%d-%d, default %d)\n", minTimeoutMs, maxTimeoutMs, defaultTimeoutMs)
+	fmt.Fprintf(w, "  -protocol int     handshake protocol number (default latest, %d)\n", mc.LatestProtocol())
+	fmt.Fprintf(w, "  -hostname string  hostname sent in the handshake (default the target IP)\n")
+	fmt.Fprintf(w, "  -isp              resolve hosting ISP via Team Cymru DNS (slower)\n")
+	fmt.Fprintf(w, "  -webhook          send Discord webhooks (requires DISCORD_WEBHOOK_URL)\n")
+	fmt.Fprintf(w, "  -no-progress      disable the progress line\n")
+	fmt.Fprintf(w, "  -list-versions    print all supported Minecraft versions and exit\n\n")
+	fmt.Fprintf(w, "Supported server types:\n  %s\n\n", strings.Join(mc.ValidServerTypeNames(), ", "))
+	fmt.Fprintf(w, "Latest supported Minecraft version: %s (protocol %d)\n", mc.LatestVersion().Name, mc.LatestProtocol())
+}
+
+func parseArgs(args []string) (Options, error) {
+	var opts Options
+	if len(args) == 0 {
+		usage(os.Stderr)
+		return opts, errors.New("missing command")
 	}
-	for _, term := range terms {
-		if strings.Contains(versionName, term.term) || strings.Contains(motd, term.term) {
-			return term.t
+
+	mode := strings.ToLower(args[0])
+	switch mode {
+	case "cidr", "masscan", "pipe":
+	case "-h", "--help", "help":
+		usage(os.Stderr)
+		return opts, flag.ErrHelp
+	default:
+		return opts, fmt.Errorf("unknown command %q (expected cidr, masscan or pipe)", mode)
+	}
+
+	fs := flag.NewFlagSet("mc-scanner "+mode, flag.ContinueOnError)
+	fs.SetOutput(os.Stderr)
+	outputFile := fs.String("o", "hits.csv", "output CSV file")
+	threads := fs.Int("t", defaultThreads, "concurrent workers")
+	minPlayers := fs.Int("min", 0, "minimum online players")
+	portRange := fs.String("p", strconv.Itoa(defaultPort), "port or port range")
+	versionSpec := fs.String("version", "all", "version range filter")
+	softwareSpec := fs.String("software", "all", "server type filter")
+	keywordFile := fs.String("keywords", "", "keyword filter file")
+	timeoutMs := fs.Int("timeout", defaultTimeoutMs, "timeout in milliseconds")
+	protocol := fs.Int("protocol", mc.LatestProtocol(), "handshake protocol number")
+	hostname := fs.String("hostname", "", "hostname sent in the handshake")
+	sendWebhook := fs.Bool("webhook", false, "send Discord webhooks")
+	lookupISP := fs.Bool("isp", false, "resolve hosting ISP")
+	noProgress := fs.Bool("no-progress", false, "disable progress output")
+	listVersions := fs.Bool("list-versions", false, "print supported Minecraft versions")
+	showVersion := fs.Bool("version-info", false, "print build version and exit")
+
+	flagArgs, positional, err := splitFlags(args[1:])
+	if err != nil {
+		return opts, err
+	}
+	if err := fs.Parse(flagArgs); err != nil {
+		return opts, err
+	}
+
+	if *showVersion {
+		fmt.Printf("mc-scanner %s (commit %s, built %s)\n", version, commit, buildDate)
+		return opts, flag.ErrHelp
+	}
+
+	if *listVersions {
+		for _, v := range mc.AllVersions() {
+			fmt.Printf("%-8s %d\n", v.Name, v.Protocol)
+		}
+		return opts, flag.ErrHelp
+	}
+
+	if *threads < 1 || *threads > maxThreads {
+		return opts, fmt.Errorf("threads must be between 1 and %d, got %d", maxThreads, *threads)
+	}
+	if *minPlayers < 0 {
+		return opts, fmt.Errorf("min players cannot be negative: %d", *minPlayers)
+	}
+	if *timeoutMs < minTimeoutMs || *timeoutMs > maxTimeoutMs {
+		return opts, fmt.Errorf("timeout must be between %d and %d ms, got %d", minTimeoutMs, maxTimeoutMs, *timeoutMs)
+	}
+	if *protocol < 0 || *protocol > 0x7FFFFFFF {
+		return opts, fmt.Errorf("invalid protocol number: %d", *protocol)
+	}
+
+	portStart, portEnd, err := parsePortRange(*portRange)
+	if err != nil {
+		return opts, err
+	}
+
+	versionRange, err := mc.ParseVersionRange(*versionSpec)
+	if err != nil {
+		return opts, err
+	}
+
+	serverTypes, err := mc.ParseServerTypes(*softwareSpec)
+	if err != nil {
+		return opts, err
+	}
+
+	var keywords []string
+	if *keywordFile != "" {
+		keywords, err = loadKeywords(*keywordFile)
+		if err != nil {
+			return opts, err
 		}
 	}
-	return ServerVanilla
+
+	rest := positional
+	switch mode {
+	case "cidr", "masscan":
+		if len(rest) != 1 {
+			usage(os.Stderr)
+			return opts, fmt.Errorf("%s mode requires exactly one input file", mode)
+		}
+	case "pipe":
+		if len(rest) != 0 {
+			usage(os.Stderr)
+			return opts, errors.New("pipe mode does not take positional arguments")
+		}
+	}
+
+	opts = Options{
+		Mode:         mode,
+		OutputFile:   *outputFile,
+		Threads:      *threads,
+		MinPlayers:   *minPlayers,
+		VersionRange: versionRange,
+		ServerTypes:  serverTypes,
+		Keywords:     keywords,
+		PortStart:    portStart,
+		PortEnd:      portEnd,
+		Timeout:      time.Duration(*timeoutMs) * time.Millisecond,
+		Protocol:     *protocol,
+		Hostname:     *hostname,
+		SendWebhook:  *sendWebhook,
+		WebhookURL:   os.Getenv("DISCORD_WEBHOOK_URL"),
+		LookupISP:    *lookupISP,
+		NoProgress:   *noProgress,
+	}
+	if len(rest) == 1 {
+		opts.InputFile = rest[0]
+	}
+	if opts.SendWebhook && opts.WebhookURL == "" {
+		return opts, errors.New("-webhook requires the DISCORD_WEBHOOK_URL environment variable")
+	}
+	return opts, nil
 }
 
-func getISP(ip string) string {
-	parts := strings.Split(ip, ".")
-	if len(parts) != 4 {
-		return "Unknown"
+func splitFlags(args []string) ([]string, []string, error) {
+	intFlags := map[string]bool{
+		"t": true, "min": true, "timeout": true, "protocol": true,
 	}
-
-	revIP := fmt.Sprintf("%s.%s.%s.%s.origin.asn.cymru.com", parts[3], parts[2], parts[1], parts[0])
-	txts, err := net.LookupTXT(revIP)
-	if err != nil || len(txts) == 0 {
-		return "Unknown"
+	boolFlags := map[string]bool{
+		"webhook": true, "no-progress": true, "list-versions": true, "isp": true, "version-info": true,
 	}
-
-	asnParts := strings.Split(txts[0], "|")
-	if len(asnParts) == 0 {
-		return "Unknown"
+	valueFlags := map[string]bool{
+		"o": true, "p": true, "version": true, "software": true, "keywords": true, "hostname": true,
 	}
-	asn := strings.TrimSpace(strings.Split(strings.TrimSpace(asnParts[0]), " ")[0])
-
-	if cached, ok := ispCache.Load(asn); ok {
-		return cached.(string)
+	var flags, positional []string
+	for i := 0; i < len(args); i++ {
+		arg := args[i]
+		if arg == "--" {
+			positional = append(positional, args[i+1:]...)
+			break
+		}
+		if !strings.HasPrefix(arg, "-") || arg == "-" {
+			positional = append(positional, arg)
+			continue
+		}
+		if strings.Contains(arg, "=") {
+			flags = append(flags, arg)
+			continue
+		}
+		name := strings.TrimLeft(arg, "-")
+		if boolFlags[name] {
+			flags = append(flags, arg)
+			continue
+		}
+		if valueFlags[name] || intFlags[name] {
+			if i+1 >= len(args) {
+				return nil, nil, fmt.Errorf("flag %s needs a value", arg)
+			}
+			flags = append(flags, arg, args[i+1])
+			i++
+			continue
+		}
+		if arg == "-h" || arg == "--help" {
+			flags = append(flags, arg)
+			continue
+		}
+		return nil, nil, fmt.Errorf("unknown flag %q", arg)
 	}
-
-	txts2, err := net.LookupTXT("AS" + asn + ".asn.cymru.com")
-	if err != nil || len(txts2) == 0 {
-		ispCache.Store(asn, "Unknown")
-		return "Unknown"
-	}
-
-	ispParts := strings.Split(txts2[0], "|")
-	if len(ispParts) < 5 {
-		ispCache.Store(asn, "Unknown")
-		return "Unknown"
-	}
-
-	isp := strings.TrimSpace(ispParts[4])
-	ispCache.Store(asn, isp)
-	return isp
+	return flags, positional, nil
 }
 
-func parseCIDR(cidr string) (uint32, uint32, error) {
-	parts := strings.Split(cidr, "/")
-	if len(parts) != 2 {
-		return 0, 0, fmt.Errorf("invalid CIDR format")
+func parsePortRange(spec string) (int, int, error) {
+	spec = strings.TrimSpace(spec)
+	if strings.Contains(spec, "-") {
+		parts := strings.Split(spec, "-")
+		if len(parts) != 2 {
+			return 0, 0, fmt.Errorf("invalid port range %q", spec)
+		}
+		start, err1 := strconv.Atoi(strings.TrimSpace(parts[0]))
+		end, err2 := strconv.Atoi(strings.TrimSpace(parts[1]))
+		if err1 != nil || err2 != nil {
+			return 0, 0, fmt.Errorf("invalid port range %q", spec)
+		}
+		if start < 1 || end > 65535 || start > end {
+			return 0, 0, fmt.Errorf("port range must be within 1-65535 and start <= end, got %q", spec)
+		}
+		return start, end, nil
 	}
-	ipStr, prefixStr := parts[0], parts[1]
-	prefix, err := strconv.Atoi(prefixStr)
-	if err != nil || prefix < 0 || prefix > 32 {
-		return 0, 0, fmt.Errorf("invalid prefix")
+	port, err := strconv.Atoi(spec)
+	if err != nil || port < 1 || port > 65535 {
+		return 0, 0, fmt.Errorf("invalid port %q", spec)
 	}
-	ip := net.ParseIP(ipStr).To4()
-	if ip == nil {
-		return 0, 0, fmt.Errorf("invalid IP")
-	}
-	ipInt := binary.BigEndian.Uint32(ip)
-	mask := uint32(0xffffffff) << (32 - prefix)
-	startIP := ipInt & mask
-	endIP := startIP + (1 << (32 - prefix)) - 1
-	return startIP, endIP, nil
+	return port, port, nil
 }
 
-func parseIPStr(ipStr string) (uint32, error) {
-	ip := net.ParseIP(ipStr).To4()
-	if ip == nil {
-		return 0, fmt.Errorf("invalid IP")
+func loadKeywords(path string) ([]string, error) {
+	f, err := os.Open(path)
+	if err != nil {
+		return nil, fmt.Errorf("open keywords file: %w", err)
 	}
-	return binary.BigEndian.Uint32(ip), nil
+	defer f.Close()
+	var kws []string
+	scanner := bufio.NewScanner(f)
+	scanner.Buffer(make([]byte, 0, 64*1024), 1024*1024)
+	for scanner.Scan() {
+		line := strings.TrimSpace(scanner.Text())
+		if line == "" || strings.HasPrefix(line, "#") {
+			continue
+		}
+		kws = append(kws, line)
+	}
+	if err := scanner.Err(); err != nil {
+		return nil, fmt.Errorf("read keywords file: %w", err)
+	}
+	return kws, nil
 }
 
-func writeVarint(buf *bytes.Buffer, value int) {
+func execute(opts Options) error {
+	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	defer stop()
+	return executeWithContext(ctx, opts)
+}
+
+func executeWithContext(ctx context.Context, opts Options) error {
+
+	var ranges []mc.IPRange
+	if opts.Mode == "cidr" {
+		var err error
+		ranges, err = loadCIDRFile(opts.InputFile)
+		if err != nil {
+			return err
+		}
+		if len(ranges) == 0 {
+			return errors.New("no valid CIDR ranges in input file")
+		}
+	}
+
+	outputFile, err := os.Create(opts.OutputFile)
+	if err != nil {
+		return fmt.Errorf("create output file: %w", err)
+	}
+	defer outputFile.Close()
+
+	s, err := newScanner(opts, csv.NewWriter(outputFile))
+	if err != nil {
+		return err
+	}
+	defer s.close()
+
+	if opts.Mode == "cidr" {
+		s.totalExpected.Store(totalJobCount(ranges, opts.PortStart, opts.PortEnd))
+	}
+
+	var progressDone chan struct{}
+	if !opts.NoProgress {
+		progressDone = make(chan struct{})
+		go s.progressLoop(progressDone)
+	}
+
+	for i := 0; i < opts.Threads; i++ {
+		s.wg.Add(1)
+		go s.worker(ctx)
+	}
+
+	var produceErr error
+	switch opts.Mode {
+	case "cidr":
+		produceErr = s.produceCIDR(ctx, ranges)
+	case "masscan":
+		produceErr = s.produceMasscanFile(ctx, opts.InputFile)
+	case "pipe":
+		produceErr = s.produceMasscanStream(ctx, os.Stdin)
+	}
+
+	close(s.jobs)
+	s.wg.Wait()
+	interrupted := ctx.Err() != nil
+	if progressDone != nil {
+		close(progressDone)
+		<-progressDone
+	}
+	if err := s.flushOutput(); err != nil {
+		return err
+	}
+	if s.webhooks != nil {
+		s.webhooks.Close()
+	}
+	if produceErr != nil && !errors.Is(produceErr, context.Canceled) {
+		return produceErr
+	}
+	if interrupted {
+		fmt.Printf("\n\033[33mInterrupted. Partial results written to %s\033[0m\n", opts.OutputFile)
+		return nil
+	}
+	fmt.Printf("\n\033[32mScan complete. Total found: %d\033[0m\n", s.totalFound.Load())
+	return nil
+}
+
+func loadCIDRFile(path string) ([]mc.IPRange, error) {
+	f, err := os.Open(path)
+	if err != nil {
+		return nil, fmt.Errorf("open CIDR file: %w", err)
+	}
+	defer f.Close()
+	var ranges []mc.IPRange
+	scanner := bufio.NewScanner(f)
+	scanner.Buffer(make([]byte, 0, 64*1024), 1024*1024)
+	var invalid int
+	for scanner.Scan() {
+		line := strings.TrimSpace(scanner.Text())
+		if line == "" || strings.HasPrefix(line, "#") {
+			continue
+		}
+		r, err := mc.ParseCIDR(line)
+		if err != nil {
+			invalid++
+			log.Printf("skipping invalid CIDR %q: %v", line, err)
+			continue
+		}
+		ranges = append(ranges, r)
+	}
+	if err := scanner.Err(); err != nil {
+		return nil, fmt.Errorf("read CIDR file: %w", err)
+	}
+	if invalid > 0 {
+		log.Printf("%d invalid CIDR entries skipped", invalid)
+	}
+	return ranges, nil
+}
+
+func totalJobCount(ranges []mc.IPRange, portStart, portEnd int) int64 {
+	var total int64
+	ports := int64(portEnd - portStart + 1)
+	for _, r := range ranges {
+		total += int64(r.Count()) * ports
+	}
+	return total
+}
+
+type scannerState struct {
+	opts          Options
+	filter        mc.ServerFilter
+	jobs          chan ScanJob
+	wg            sync.WaitGroup
+	totalScanned  atomic.Int64
+	totalFound    atomic.Int64
+	totalExpected atomic.Int64
+	started       time.Time
+	outFile       *csv.Writer
+	outMu         sync.Mutex
+	printMu       sync.Mutex
+	webhooks      *WebhookSender
+}
+
+func newScanner(opts Options, outputFile *csv.Writer) (*scannerState, error) {
+	s := &scannerState{
+		opts:    opts,
+		filter:  mc.NewServerFilter(opts.ServerTypes, opts.Keywords, opts.VersionRange),
+		jobs:    make(chan ScanJob, jobQueueSize),
+		started: time.Now(),
+		outFile: outputFile,
+	}
+	if err := s.outFile.Write([]string{
+		"address", "version", "protocol", "online", "max", "players", "motd", "software", "isp",
+	}); err != nil {
+		return nil, fmt.Errorf("write csv header: %w", err)
+	}
+	if opts.SendWebhook {
+		s.webhooks = NewWebhookSender(opts.WebhookURL, 2)
+	}
+	return s, nil
+}
+
+func (s *scannerState) close() {
+	if s.webhooks != nil {
+		s.webhooks.Close()
+	}
+}
+
+func (s *scannerState) flushOutput() error {
+	s.outMu.Lock()
+	defer s.outMu.Unlock()
+	s.outFile.Flush()
+	if err := s.outFile.Error(); err != nil {
+		return fmt.Errorf("write output: %w", err)
+	}
+	return nil
+}
+
+func (s *scannerState) worker(ctx context.Context) {
+	defer s.wg.Done()
+	pingOpts := mc.Options{
+		Timeout:   s.opts.Timeout,
+		Protocol:  s.opts.Protocol,
+		Hostname:  s.opts.Hostname,
+		MaxSample: 1000,
+	}
 	for {
-		temp := byte(value & 0x7F)
-		value >>= 7
-		if value != 0 {
-			temp |= 0x80
-		}
-		buf.WriteByte(temp)
-		if value == 0 {
-			break
-		}
-	}
-}
-
-func writeString(buf *bytes.Buffer, str string) {
-	writeVarint(buf, len(str))
-	buf.WriteString(str)
-}
-
-func ipToString(ip uint32) string {
-	buf := make([]byte, 0, 15)
-	buf = strconv.AppendUint(buf, uint64(ip>>24), 10)
-	buf = append(buf, '.')
-	buf = strconv.AppendUint(buf, uint64((ip>>16)&0xFF), 10)
-	buf = append(buf, '.')
-	buf = strconv.AppendUint(buf, uint64((ip>>8)&0xFF), 10)
-	buf = append(buf, '.')
-	buf = strconv.AppendUint(buf, uint64(ip&0xFF), 10)
-	return string(buf)
-}
-
-func ipPortToString(ip uint32, port int) string {
-	buf := make([]byte, 0, 21)
-	buf = strconv.AppendUint(buf, uint64(ip>>24), 10)
-	buf = append(buf, '.')
-	buf = strconv.AppendUint(buf, uint64((ip>>16)&0xFF), 10)
-	buf = append(buf, '.')
-	buf = strconv.AppendUint(buf, uint64((ip>>8)&0xFF), 10)
-	buf = append(buf, '.')
-	buf = strconv.AppendUint(buf, uint64(ip&0xFF), 10)
-	buf = append(buf, ':')
-	buf = strconv.AppendUint(buf, uint64(port), 10)
-	return string(buf)
-}
-
-func decodeVarint(data []byte) (int, int, error) {
-	var value int
-	var shift int
-	for i, b := range data {
-		if i >= 5 {
-			return 0, 0, fmt.Errorf("varint too long")
-		}
-		value |= int(b&0x7F) << shift
-		if (b & 0x80) == 0 {
-			return value, i + 1, nil
-		}
-		shift += 7
-	}
-	return 0, 0, fmt.Errorf("incomplete varint")
-}
-
-func simplePing(conn net.Conn, ipStr string, port int) (string, error) {
-	conn.SetDeadline(time.Now().Add(timeoutMs * time.Millisecond))
-
-	hs := hsPool.Get().(*bytes.Buffer)
-	hs.Reset()
-	defer hsPool.Put(hs)
-
-	hs.WriteByte(0x00)
-	writeVarint(hs, 767)
-	writeString(hs, ipStr)
-	binary.Write(hs, binary.BigEndian, uint16(port))
-	writeVarint(hs, 1)
-
-	out := hsPool.Get().(*bytes.Buffer)
-	out.Reset()
-	defer hsPool.Put(out)
-
-	writeVarint(out, hs.Len())
-	out.Write(hs.Bytes())
-	out.Write([]byte{0x01, 0x00})
-
-	conn.Write(out.Bytes())
-
-	bufPtr := bufPool.Get().(*[]byte)
-	buf := *bufPtr
-	defer bufPool.Put(bufPtr)
-
-	n, err := conn.Read(buf)
-	if err != nil || n < 2 {
-		return "", fmt.Errorf("short read")
-	}
-
-	data := buf[:n]
-	offset := 0
-
-	_, nVarint, err := decodeVarint(data[offset:])
-	if err != nil || offset+nVarint > len(data) {
-		return "", err
-	}
-	offset += nVarint
-
-	if offset >= len(data) {
-		return "", fmt.Errorf("no packet id")
-	}
-	offset++
-
-	if offset >= len(data) {
-		return "", fmt.Errorf("no json len")
-	}
-	jsonLen, nVarint, err := decodeVarint(data[offset:])
-	if err != nil || offset+nVarint > len(data) {
-		return "", err
-	}
-	offset += nVarint
-
-	if offset > len(data) {
-		return "", fmt.Errorf("malformed packet")
-	}
-
-	if jsonLen < 0 || jsonLen > 1048576 {
-		return "", fmt.Errorf("malformed packet: invalid json length")
-	}
-
-	allocLen := jsonLen
-	if allocLen < len(data[offset:]) {
-		allocLen = len(data[offset:])
-	}
-
-	fullData := make([]byte, len(data[offset:]), allocLen)
-	copy(fullData, data[offset:])
-
-	for len(fullData) < jsonLen {
-		extra := make([]byte, bufferSize)
-		en, err := conn.Read(extra)
-		if err != nil && err != io.EOF {
-			break
-		}
-		if en == 0 {
-			break
-		}
-		fullData = append(fullData, extra[:en]...)
-	}
-
-	if len(fullData) > jsonLen {
-		fullData = fullData[:jsonLen]
-	}
-
-	return string(fullData), nil
-}
-
-func legacyPing(conn net.Conn) (string, error) {
-	conn.SetDeadline(time.Now().Add(timeoutMs * time.Millisecond))
-	conn.Write([]byte{0xFE, 0x01})
-
-	bufPtr := legacyBufPool.Get().(*[]byte)
-	buf := *bufPtr
-	defer legacyBufPool.Put(bufPtr)
-
-	n, err := conn.Read(buf)
-	if err != nil || n < 3 || buf[0] != 0xFF {
-		return "", fmt.Errorf("invalid legacy response")
-	}
-
-	raw := string(buf[3:n])
-	parts := strings.Split(raw, "\x00")
-
-	if len(parts) >= 6 {
-		return fmt.Sprintf("LEGACY|%s|%s|%s|%s", parts[2], parts[3], parts[4], parts[5]), nil
-	}
-
-	return "", fmt.Errorf("unrecognized legacy format")
-}
-
-type version struct {
-	Name     string `json:"name"`
-	Protocol int    `json:"protocol"`
-}
-
-type players struct {
-	Max    int      `json:"max"`
-	Online int      `json:"online"`
-	Sample []Player `json:"sample"`
-}
-
-type description struct {
-	Text string `json:"text"`
-}
-
-type response struct {
-	Version     version     `json:"version"`
-	Players     players     `json:"players"`
-	Description interface{} `json:"description"`
-	Favicon     string      `json:"favicon"`
-}
-
-func parseResponse(resp string, isLegacy bool) (ServerInfo, error) {
-	var info ServerInfo
-
-	if isLegacy && strings.HasPrefix(resp, "LEGACY|") {
-		bits := strings.Split(resp, "|")
-		if len(bits) < 5 {
-			return info, fmt.Errorf("bad legacy")
-		}
-
-		info.VersionName = strings.ReplaceAll(bits[1], "\x00", "")
-		info.MOTD = strings.ReplaceAll(bits[2], "\x00", "")
-		info.OnlinePlayers, _ = strconv.Atoi(strings.ReplaceAll(bits[3], "\x00", ""))
-		info.MaxPlayers, _ = strconv.Atoi(strings.ReplaceAll(bits[4], "\x00", ""))
-
-		info.ServerType = detectServerType(info.VersionName, info.MOTD)
-		info.Software = serverTypeToString(info.ServerType)
-		return info, nil
-	}
-
-	var r response
-	if err := json.Unmarshal([]byte(resp), &r); err != nil {
-		return info, err
-	}
-
-	info.VersionName = r.Version.Name
-	info.Protocol = r.Version.Protocol
-	info.MaxPlayers = r.Players.Max
-	info.OnlinePlayers = r.Players.Online
-
-	for _, p := range r.Players.Sample {
-		if len(p.Name) > 0 && info.PlayerCount < maxPlayers {
-			info.Players = append(info.Players, Player{Name: p.Name})
-			info.PlayerCount++
-		}
-	}
-
-	info.MOTD = parseComponent(r.Description)
-
-	info.ServerType = detectServerType(info.VersionName, info.MOTD)
-	info.Software = serverTypeToString(info.ServerType)
-	return info, nil
-}
-
-func parseComponent(msg interface{}) string {
-	switch v := msg.(type) {
-	case string:
-		return v
-	case map[string]interface{}:
-		var sb strings.Builder
-		if col, ok := v["color"].(string); ok {
-			if strings.HasPrefix(col, "#") {
-				sb.WriteString("{#" + strings.ToUpper(col[1:]) + "}")
-			} else {
-				sb.WriteString(colorToCode(col))
+		select {
+		case <-ctx.Done():
+			return
+		case job, ok := <-s.jobs:
+			if !ok {
+				return
 			}
+			s.scanOne(ctx, job, pingOpts)
 		}
-		if b, ok := v["bold"].(bool); ok && b {
-			sb.WriteString("§l")
+	}
+}
+
+func (s *scannerState) scanOne(ctx context.Context, job ScanJob, pingOpts mc.Options) {
+	s.totalScanned.Add(1)
+	ipStr := mc.IPToString(job.IP)
+	result, err := mc.Ping(ctx, ipStr, job.Port, pingOpts)
+	if err != nil {
+		return
+	}
+	info := result.Info
+	if info.OnlinePlayers < s.opts.MinPlayers {
+		return
+	}
+	if !s.filter.Matches(info) {
+		return
+	}
+	if s.opts.LookupISP {
+		info.ISP = mc.LookupISP(ipStr)
+	} else {
+		info.ISP = "Unknown"
+	}
+	s.totalFound.Add(1)
+	s.printHit(ipStr, job.Port, info)
+	if err := s.writeHit(ipStr, job.Port, info); err != nil {
+		s.logError("write hit: %v", err)
+	}
+	if s.webhooks != nil {
+		s.webhooks.Enqueue(webhookPayload(info, ipStr, job.Port))
+	}
+}
+
+func (s *scannerState) printHit(ip string, port int, info mc.ServerInfo) {
+	playerList := "None"
+	if info.PlayerCount > 0 {
+		names := make([]string, 0, info.PlayerCount)
+		for _, p := range info.Players {
+			names = append(names, p.Name)
 		}
-		if t, ok := v["text"].(string); ok {
-			sb.WriteString(t)
+		playerList = strings.Join(names, ", ")
+	}
+	s.printMu.Lock()
+	defer s.printMu.Unlock()
+	fmt.Print("\r\033[K")
+	fmt.Printf(
+		"\n\033[1;34m%s\033[0m\n"+
+			"\033[1;36m%s:%d\033[0m\n"+
+			" ISP:      %s\n"+
+			" Version:  %s (%d)\n"+
+			" Software: %s\n"+
+			" Players:  %d/%d\n"+
+			" Names:    %s\n"+
+			" MOTD:     %s\n",
+		strings.Repeat("─", 52),
+		ip, port,
+		info.ISP,
+		mc.MOTDToANSI(info.VersionName), info.Protocol,
+		info.Software,
+		info.OnlinePlayers, info.MaxPlayers,
+		mc.MOTDToANSI(playerList),
+		mc.MOTDToANSI(info.MOTD),
+	)
+}
+
+func (s *scannerState) writeHit(ip string, port int, info mc.ServerInfo) error {
+	players := make([]string, 0, info.PlayerCount)
+	for _, p := range info.Players {
+		players = append(players, p.Name)
+	}
+	record := []string{
+		fmt.Sprintf("%s:%d", ip, port),
+		info.VersionName,
+		fmt.Sprintf("%d", info.Protocol),
+		fmt.Sprintf("%d", info.OnlinePlayers),
+		fmt.Sprintf("%d", info.MaxPlayers),
+		strings.Join(players, ";"),
+		info.MOTD,
+		info.Software,
+		info.ISP,
+	}
+	s.outMu.Lock()
+	defer s.outMu.Unlock()
+	if err := s.outFile.Write(record); err != nil {
+		return err
+	}
+	return s.outFile.Error()
+}
+
+func (s *scannerState) logError(format string, args ...any) {
+	s.printMu.Lock()
+	defer s.printMu.Unlock()
+	fmt.Fprintf(os.Stderr, format+"\n", args...)
+}
+
+func (s *scannerState) progressLoop(done <-chan struct{}) {
+	ticker := time.NewTicker(250 * time.Millisecond)
+	defer ticker.Stop()
+	for {
+		select {
+		case <-done:
+			return
+		case <-ticker.C:
+			s.renderProgress()
 		}
-		if extra, ok := v["extra"].([]interface{}); ok {
-			for _, e := range extra {
-				sb.WriteString(parseComponent(e))
+	}
+}
+
+func (s *scannerState) renderProgress() {
+	scanned := s.totalScanned.Load()
+	found := s.totalFound.Load()
+	elapsed := time.Since(s.started).Seconds()
+	if elapsed < 0.05 {
+		return
+	}
+	rate := float64(scanned) / elapsed
+	s.printMu.Lock()
+	defer s.printMu.Unlock()
+	expected := s.totalExpected.Load()
+	if expected > 0 {
+		remaining := expected - scanned
+		if remaining < 0 {
+			remaining = 0
+		}
+		eta := "00:00:00"
+		if rate > 0 {
+			secs := int(float64(remaining) / rate)
+			eta = fmt.Sprintf("%02d:%02d:%02d", secs/3600, (secs%3600)/60, secs%60)
+		}
+		fmt.Printf("\r\033[KAttempts: %d | Found: %d | Attempts/s: %.0f | ETA: %s | %d/%d",
+			scanned, found, rate, eta, scanned, expected)
+		return
+	}
+	fmt.Printf("\r\033[KAttempts: %d | Found: %d | Attempts/s: %.0f", scanned, found, rate)
+}
+
+type WebhookSender struct {
+	url    string
+	client *http.Client
+	ch     chan []byte
+	wg     sync.WaitGroup
+	once   sync.Once
+}
+
+func NewWebhookSender(url string, workers int) *WebhookSender {
+	if workers < 1 {
+		workers = 1
+	}
+	w := &WebhookSender{
+		url:    url,
+		client: &http.Client{Timeout: 10 * time.Second},
+		ch:     make(chan []byte, 256),
+	}
+	for i := 0; i < workers; i++ {
+		w.wg.Add(1)
+		go w.worker()
+	}
+	return w
+}
+
+func (w *WebhookSender) Enqueue(payload []byte) {
+	select {
+	case w.ch <- payload:
+	default:
+	}
+}
+
+func (w *WebhookSender) Close() {
+	w.once.Do(func() {
+		close(w.ch)
+		w.wg.Wait()
+	})
+}
+
+func (w *WebhookSender) worker() {
+	defer w.wg.Done()
+	for payload := range w.ch {
+		w.send(payload)
+	}
+}
+
+func (w *WebhookSender) send(payload []byte) {
+	for attempt := 0; attempt < 3; attempt++ {
+		req, err := http.NewRequest(http.MethodPost, w.url, strings.NewReader(string(payload)))
+		if err != nil {
+			return
+		}
+		req.Header.Set("Content-Type", "application/json")
+		resp, err := w.client.Do(req)
+		if err != nil {
+			time.Sleep(time.Duration(attempt+1) * time.Second)
+			continue
+		}
+		body, _ := io.ReadAll(io.LimitReader(resp.Body, 4096))
+		_ = resp.Body.Close()
+		if resp.StatusCode == http.StatusTooManyRequests {
+			wait := time.Duration(1+attempt) * time.Second
+			if resp.Header.Get("Retry-After") != "" {
+				if secs, err := strconv.Atoi(resp.Header.Get("Retry-After")); err == nil && secs > 0 {
+					wait = time.Duration(secs) * time.Second
+				}
 			}
+			time.Sleep(wait)
+			continue
 		}
-		return sb.String()
-	case []interface{}:
-		var sb strings.Builder
-		for _, e := range v {
-			sb.WriteString(parseComponent(e))
+		if resp.StatusCode >= 200 && resp.StatusCode < 300 {
+			return
 		}
-		return sb.String()
-	default:
-		return ""
+		_ = body
+		return
 	}
 }
 
-func colorToCode(color string) string {
-	codes := map[string]string{
-		"black": "§0", "dark_blue": "§1", "dark_green": "§2", "dark_aqua": "§3",
-		"dark_red": "§4", "dark_purple": "§5", "gold": "§6", "gray": "§7",
-		"dark_gray": "§8", "blue": "§9", "green": "§a", "aqua": "§b",
-		"red": "§c", "light_purple": "§d", "yellow": "§e", "white": "§f",
-	}
-	return codes[strings.ToLower(color)]
-}
-
-func motdToANSI(motd string) string {
-	replacements := map[string]string{
-		"§0": "\033[30m", // Black
-		"§1": "\033[34m", // Dark Blue
-		"§2": "\033[32m", // Dark Green
-		"§3": "\033[36m", // Dark Aqua
-		"§4": "\033[31m", // Dark Red
-		"§5": "\033[35m", // Dark Purple
-		"§6": "\033[33m", // Gold
-		"§7": "\033[37m", // Gray
-		"§8": "\033[90m", // Dark Gray
-		"§9": "\033[94m", // Blue
-		"§a": "\033[92m", // Green
-		"§b": "\033[96m", // Aqua
-		"§c": "\033[91m", // Red
-		"§d": "\033[95m", // Light Purple
-		"§e": "\033[93m", // Yellow
-		"§f": "\033[97m", // White
-		"§l": "\033[1m",  // Bold
-		"§m": "\033[9m",  // Strikethrough
-		"§n": "\033[4m",  // Underline
-		"§o": "\033[3m",  // Italic
-		"§r": "\033[0m",  // Reset
-	}
-
-	res := motd
-	for k, v := range replacements {
-		res = strings.ReplaceAll(res, k, v)
-	}
-
-	// GNU Screen breaks on truecolor \033[38;2;... so we strip the hex tags entirely
-	re := regexp.MustCompile(`\{#([0-9A-Fa-f]{6})\}`)
-	res = re.ReplaceAllString(res, "")
-
-	return res + "\033[0m"
-}
-
-func sendDiscordWebhook(info ServerInfo, ip string, port int) error {
-	thumbnailURL := ""
-	switch info.ServerType {
-	case ServerNeoForge:
-		thumbnailURL = "https://images.opencollective.com/neoforged/ec5f2ea/logo/256.png"
-	case ServerLexForge:
-		thumbnailURL = "https://encrypted-tbn0.gstatic.com/images?q=tbn:ANd9GcSUs55nkjiEFR-2RL9nfedkXcYZCAcWNlfLpg&s"
-	case ServerPaper:
-		thumbnailURL = "https://avatars.githubusercontent.com/u/7608950?v=4"
-	case ServerSpigot:
-		thumbnailURL = "https://avatars.githubusercontent.com/u/4350249?s=280&v=4"
-	case ServerBukkit:
-		thumbnailURL = "https://scalacube.com/images/store/minecraft/bukkit.png"
-	case ServerPurpur:
-		thumbnailURL = "https://encrypted-tbn0.gstatic.com/images?q=tbn:ANd9GcQ8FlqhlA9V0LDr7C2ODc1AuNAnKfavAPA1sA&s"
-	case ServerFolia:
-		thumbnailURL = "https://cdn.apexminecrafthosting.com/img/uploads/2023/05/03204606/Folia-Logo.png"
-	case ServerPufferfish:
-		thumbnailURL = "https://docs.pufferfish.host/content/images/2022/03/PufferFish---Exposicion---17---BorderAndBg-1.png"
-	case ServerVelocity:
-		thumbnailURL = "https://encrypted-tbn0.gstatic.com/images?q=tbn:ANd9GcT3OWGnXVMjqDOxEz9K3kwXb2MfAxEfnSjV741AZey5ielFMmmMub8qK7NUAKygwwXSO8s&usqp=CAU"
-	case ServerLeaves:
-		thumbnailURL = "https://www.leafmc.one/logo.svg"
-	case ServerWaterfall:
-		thumbnailURL = "https://encrypted-tbn0.gstatic.com/images?q=tbn:ANd9GcSUs55nkjiEFR-2RL9nfedkXcYZCAcWNlfLpg&s"
-	case ServerBungeeCord:
-		thumbnailURL = "https://proxy.spigotmc.org/0e97ad6ff9f812673c4274b355fb5aa8289bc6e9/687474703a2f2f692e696d6775722e636f6d2f4d41673272324a2e706e67"
-	case ServerThermos:
-		thumbnailURL = "https://avatars.githubusercontent.com/u/17219471?s=48&v=4"
-	case ServerVanilla:
-		thumbnailURL = "https://minecraft.wiki/images/Grass_Block_JE7_BE6.png"
-	default:
-		thumbnailURL = "https://minecraft.wiki/images/Grass_Block_JE7_BE6.png"
-	}
-	embed := map[string]interface{}{
+func webhookPayload(info mc.ServerInfo, ip string, port int) []byte {
+	embed := map[string]any{
 		"title": "New Minecraft Server Discovered",
 		"color": 5763719,
-		"fields": []map[string]interface{}{
+		"fields": []map[string]any{
 			{"name": "IP:Port", "value": fmt.Sprintf("`%s:%d`", ip, port), "inline": true},
 			{"name": "ISP", "value": fmt.Sprintf("`%s`", info.ISP), "inline": true},
 			{"name": "Software", "value": fmt.Sprintf("`%s`", info.Software), "inline": true},
@@ -658,432 +748,127 @@ func sendDiscordWebhook(info ServerInfo, ip string, port int) error {
 			{"name": "MOTD", "value": fmt.Sprintf("`%s`", info.MOTD)},
 		},
 		"timestamp": time.Now().UTC().Format(time.RFC3339),
-		"thumbnail": map[string]string{
-			"url": thumbnailURL,
-		},
 	}
-	payload := map[string][]map[string]interface{}{
-		"embeds": {embed},
-	}
+	payload := map[string]any{"embeds": []any{embed}}
 	body, err := json.Marshal(payload)
 	if err != nil {
-		return fmt.Errorf("marshal payload: %w", err)
+		return nil
 	}
+	return body
+}
 
-	req, err := http.NewRequest("POST", webhookURL, bytes.NewBuffer(body))
-	if err != nil {
-		return fmt.Errorf("create request: %w", err)
+func (s *scannerState) produceCIDR(ctx context.Context, ranges []mc.IPRange) error {
+	for _, r := range ranges {
+		for ip := uint64(r.Start); ip <= uint64(r.End); ip++ {
+			for port := s.opts.PortStart; port <= s.opts.PortEnd; port++ {
+				select {
+				case <-ctx.Done():
+					return ctx.Err()
+				case s.jobs <- ScanJob{IP: uint32(ip), Port: port}:
+				}
+			}
+		}
 	}
-	req.Header.Set("Content-Type", "application/json")
-
-	resp, err := webhookClient.Do(req)
-	if err != nil {
-		return fmt.Errorf("send request: %w", err)
-	}
-	defer resp.Body.Close()
 	return nil
 }
 
-func matchesKeywords(motd string, keywords []string) bool {
-	if len(keywords) == 0 {
-		return true
+func (s *scannerState) produceMasscanFile(ctx context.Context, path string) error {
+	f, err := os.Open(path)
+	if err != nil {
+		return fmt.Errorf("open masscan file: %w", err)
 	}
-	for _, keyword := range keywords {
-		if strings.Contains(motd, keyword) {
-			return true
-		}
-	}
-	return false
+	defer f.Close()
+	return s.produceMasscanStream(ctx, f)
 }
 
-func matchesServerType(serverType ServerType, targetServers map[ServerType]bool) bool {
-	if len(targetServers) == 0 {
-		return true
+type dedupeSet struct {
+	shards [64]struct {
+		mu sync.Mutex
+		m  map[uint64]struct{}
 	}
-	return targetServers[serverType]
 }
 
-func matchesVersionRange(versionName, versionRange string) bool {
-	if versionRange == "all" {
-		return true
+func newDedupeSet() *dedupeSet {
+	d := &dedupeSet{}
+	for i := range d.shards {
+		d.shards[i].m = make(map[uint64]struct{})
 	}
-	versionParts := strings.Split(versionRange, "-")
-	if len(versionParts) != 2 {
-		return false
-	}
-	startVersion := strings.TrimSpace(versionParts[0])
-	endVersion := strings.TrimSpace(versionParts[1])
-	versionName = strings.TrimSpace(versionName)
+	return d
+}
 
-	if startVersion == endVersion {
-		return strings.Contains(versionName, startVersion)
-	}
-
-	startParts := strings.Split(startVersion, ".")
-	endParts := strings.Split(endVersion, ".")
-	versionParts = strings.Split(versionName, ".")
-
-	if len(startParts) < 2 || len(endParts) < 2 || len(versionParts) < 2 {
+func (d *dedupeSet) add(key uint64) bool {
+	shard := &d.shards[key&63]
+	shard.mu.Lock()
+	defer shard.mu.Unlock()
+	if _, ok := shard.m[key]; ok {
 		return false
 	}
-
-	startMajor, _ := strconv.Atoi(startParts[0])
-	startMinor, _ := strconv.Atoi(startParts[1])
-	endMajor, _ := strconv.Atoi(endParts[0])
-	endMinor, _ := strconv.Atoi(endParts[1])
-
-	versionMajor, err := strconv.Atoi(versionParts[0])
-	if err != nil {
-		return false
-	}
-	versionMinor, err := strconv.Atoi(versionParts[1])
-	if err != nil {
-		return false
-	}
-
-	if versionMajor < startMajor || versionMajor > endMajor {
-		return false
-	}
-	if versionMajor == startMajor && versionMinor < startMinor {
-		return false
-	}
-	if versionMajor == endMajor && versionMinor > endMinor {
-		return false
-	}
+	shard.m[key] = struct{}{}
 	return true
 }
 
-func scanWorker(data *ThreadData, jobs <-chan ScanJob, wg *sync.WaitGroup) {
-	defer wg.Done()
-
-	for job := range jobs {
-		atomic.AddInt64(&totalScanned, 1)
-
-		addrStr := ipPortToString(job.IP, job.Port)
-
-		conn, err := net.DialTimeout("tcp", addrStr, timeoutMs*time.Millisecond)
-		if err != nil {
+func (s *scannerState) produceMasscanStream(ctx context.Context, r io.Reader) error {
+	scanner := bufio.NewScanner(r)
+	scanner.Buffer(make([]byte, 0, 64*1024), 1024*1024)
+	seen := newDedupeSet()
+	for scanner.Scan() {
+		line := strings.TrimSpace(scanner.Text())
+		if line == "" || strings.HasPrefix(line, "#") {
 			continue
 		}
-
-		ipStr := ipToString(job.IP)
-		isLegacy := false
-
-		resp, err := simplePing(conn, ipStr, job.Port)
-		conn.Close()
-
-		if err != nil {
-			conn2, err2 := net.DialTimeout("tcp", addrStr, timeoutMs*time.Millisecond)
-			if err2 != nil {
-				continue
-			}
-			resp, err = legacyPing(conn2)
-			conn2.Close()
-			isLegacy = true
-
-			if err != nil {
-				continue
-			}
-		}
-
-		info, err := parseResponse(resp, isLegacy)
-		if err != nil {
+		ip, port, ok := parseMasscanLine(line)
+		if !ok {
 			continue
 		}
-
-		if info.OnlinePlayers >= data.MinPlayers &&
-			!strings.Contains(info.MOTD, "§b§d§f§d§b") &&
-			matchesKeywords(info.MOTD, data.Keywords) &&
-			matchesServerType(info.ServerType, data.TargetServers) &&
-			matchesVersionRange(info.VersionName, data.VersionRange) {
-
-			info.ISP = getISP(ipStr)
-			atomic.AddInt64(&totalFound, 1)
-
-			data.PrintMutex.Lock()
-			fmt.Print("\r\033[K")
-
-			playerList := "None"
-			if info.PlayerCount > 0 {
-				names := make([]string, 0, info.PlayerCount)
-				for _, p := range info.Players {
-					names = append(names, p.Name)
-				}
-				playerList = strings.Join(names, ", ")
-			}
-
-			fmt.Printf(
-				"\n\033[1;34m━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━\033[0m\n"+
-					"\033[1;32m 🎯 \033[1;36m%s:%d\033[0m\n"+
-					"\033[1;30m ├─ \033[1;37mISP:      \033[0;36m%s\033[0m\n"+
-					"\033[1;30m ├─ \033[1;37mVersion:  \033[0;32m%s \033[1;30m(%d)\033[0m\n"+
-					"\033[1;30m ├─ \033[1;37mSoftware: \033[0;33m%s\033[0m\n"+
-					"\033[1;30m ├─ \033[1;37mPlayers:  \033[0;35m%d/%d\033[0m\n"+
-					"\033[1;30m ├─ \033[1;37mNames:    \033[0;36m%s\033[0m\n"+
-					"\033[1;30m └─ \033[1;37mMOTD:\033[0m\n%s\n",
-				ipStr, job.Port,
-				info.ISP,
-				motdToANSI(info.VersionName), info.Protocol,
-				info.Software,
-				info.OnlinePlayers, info.MaxPlayers,
-				motdToANSI(playerList),
-				motdToANSI(info.MOTD),
-			)
-
-			fmt.Fprintf(data.OutputFile, "%s:%d,%s,%d,%d,%d,%s,%s,%s,%s\n",
-				ipStr, job.Port, info.VersionName, info.Protocol, info.OnlinePlayers, info.MaxPlayers, playerList, info.MOTD, info.Software, info.ISP)
-
-			data.PrintMutex.Unlock()
-
-			if data.SendWebhook {
-				go sendDiscordWebhook(info, ipStr, job.Port)
-			}
+		if !seen.add(mc.MakeJobKey(ip, port)) {
+			continue
+		}
+		select {
+		case <-ctx.Done():
+			return ctx.Err()
+		case s.jobs <- ScanJob{IP: ip, Port: port}:
 		}
 	}
+	if err := scanner.Err(); err != nil {
+		return fmt.Errorf("read masscan stream: %w", err)
+	}
+	return nil
 }
 
-func printUsage() {
-	log.Printf("Usage (CIDR):    %s cidr <cidr_file> <output_file> <threads> <port_range> <min_players> <version_range> <software_types> [keyword_file]\n", os.Args[0])
-	log.Printf("Usage (Masscan): %s masscan <masscan_file> <output_file> <threads> <min_players> <version_range> <software_types> [keyword_file]\n", os.Args[0])
-	log.Printf("Usage (Pipe):    %s pipe <output_file> <threads> <min_players> <version_range> <software_types> [keyword_file]\n", os.Args[0])
-	os.Exit(1)
-}
-
-func loadKeywords(path string) []string {
-	var kws []string
-	kf, err := os.Open(path)
-	if err == nil {
-		ks := bufio.NewScanner(kf)
-		for ks.Scan() {
-			kws = append(kws, strings.TrimSpace(ks.Text()))
-		}
-		kf.Close()
+func parseMasscanLine(line string) (uint32, int, bool) {
+	fields := strings.Fields(line)
+	if len(fields) == 0 {
+		return 0, 0, false
 	}
-	return kws
-}
-
-func main() {
-	if len(os.Args) < 2 {
-		printUsage()
-	}
-
-	mode := strings.ToLower(os.Args[1])
-
-	var inputFile, outputPath, portRange, versionRange, softwareArg string
-	var threads, minPlayers int
-	var keywords []string
-	sendWebhook := true
-
-	if mode == "cidr" {
-		if len(os.Args) < 9 || len(os.Args) > 10 {
-			printUsage()
-		}
-		inputFile = os.Args[2]
-		outputPath = os.Args[3]
-		threads, _ = strconv.Atoi(os.Args[4])
-		portRange = os.Args[5]
-		minPlayers, _ = strconv.Atoi(os.Args[6])
-		versionRange = os.Args[7]
-		softwareArg = strings.ToLower(os.Args[8])
-		if len(os.Args) == 10 {
-			keywords = loadKeywords(os.Args[9])
-		}
-	} else if mode == "masscan" {
-		if len(os.Args) < 8 || len(os.Args) > 9 {
-			printUsage()
-		}
-		inputFile = os.Args[2]
-		outputPath = os.Args[3]
-		threads, _ = strconv.Atoi(os.Args[4])
-		minPlayers, _ = strconv.Atoi(os.Args[5])
-		versionRange = os.Args[6]
-		softwareArg = strings.ToLower(os.Args[7])
-		if len(os.Args) == 9 {
-			keywords = loadKeywords(os.Args[8])
-		}
-	} else if mode == "pipe" {
-		if len(os.Args) < 7 || len(os.Args) > 8 {
-			printUsage()
-		}
-		outputPath = os.Args[2]
-		threads, _ = strconv.Atoi(os.Args[3])
-		minPlayers, _ = strconv.Atoi(os.Args[4])
-		versionRange = os.Args[5]
-		softwareArg = strings.ToLower(os.Args[6])
-		if len(os.Args) == 8 {
-			keywords = loadKeywords(os.Args[7])
-		}
-	} else {
-		printUsage()
-	}
-
-	targetServers := make(map[ServerType]bool)
-	if softwareArg != "all" {
-		for _, s := range strings.Split(softwareArg, ",") {
-			targetServers[stringToServerType(strings.TrimSpace(s))] = true
-		}
-	}
-
-	var cidrList []string
-	var portStart, portEnd int
-
-	if mode == "cidr" {
-		portStart, portEnd = defaultPort, defaultPort
-		if strings.Contains(portRange, "-") {
-			parts := strings.Split(portRange, "-")
-			portStart, _ = strconv.Atoi(parts[0])
-			portEnd, _ = strconv.Atoi(parts[1])
-		}
-
-		fmt.Print("\033[36mCalculating total IPs...\033[0m")
-		cf, err := os.Open(inputFile)
-		if err != nil {
-			log.Fatal(err)
-		}
-		scanner := bufio.NewScanner(cf)
-		for scanner.Scan() {
-			line := strings.TrimSpace(scanner.Text())
-			if line == "" {
-				continue
+	switch fields[0] {
+	case "open":
+		if len(fields) >= 4 && fields[1] == "tcp" {
+			port, err := strconv.Atoi(fields[2])
+			if err != nil || port < 1 || port > 65535 {
+				return 0, 0, false
 			}
-			cidrList = append(cidrList, line)
-			s, e, err := parseCIDR(line)
-			if err == nil {
-				totalToScan += int64((e - s + 1) * uint32(portEnd-portStart+1))
-			}
-		}
-		cf.Close()
-		fmt.Printf(" Done. Total: \033[33m%d\033[0m tasks.\n", totalToScan)
-	}
-
-	outputFile, err := os.Create(outputPath)
-	if err != nil {
-		log.Fatal(err)
-	}
-	defer outputFile.Close()
-
-	threadData := &ThreadData{
-		OutputFile:    outputFile,
-		MinPlayers:    minPlayers,
-		Keywords:      keywords,
-		PrintMutex:    &printMutex,
-		TargetServers: targetServers,
-		SendWebhook:   sendWebhook,
-		VersionRange:  versionRange,
-	}
-
-	startTime := time.Now()
-
-	go func() {
-		ticker := time.NewTicker(200 * time.Millisecond)
-		for range ticker.C {
-			scanned := atomic.LoadInt64(&totalScanned)
-			found := atomic.LoadInt64(&totalFound)
-			if scanned == 0 {
-				continue
-			}
-
-			elapsed := time.Since(startTime).Seconds()
-			ipsPerSec := float64(scanned) / elapsed
-
-			if mode == "cidr" && totalToScan > 0 {
-				remaining := totalToScan - scanned
-				etaSecs := int(float64(remaining) / ipsPerSec)
-				etaStr := fmt.Sprintf("%02d:%02d:%02d", etaSecs/3600, (etaSecs%3600)/60, etaSecs%60)
-
-				fmt.Printf("\r\033[KAttempts: \033[33m%d\033[0m | Servers: \033[32m%d\033[0m | IPs/s: \033[36m%.2f\033[0m | ETA: \033[35m%s\033[0m | %d/%d",
-					scanned, found, ipsPerSec, etaStr, scanned, totalToScan)
-			} else {
-				fmt.Printf("\r\033[KAttempts: \033[33m%d\033[0m | Servers: \033[32m%d\033[0m | IPs/s: \033[36m%.2f\033[0m",
-					scanned, found, ipsPerSec)
-			}
-		}
-	}()
-
-	var wg sync.WaitGroup
-	// Massive buffer to prevent masscan's receive thread from blocking when piped
-	jobs := make(chan ScanJob, 1000000)
-
-	for i := 0; i < threads; i++ {
-		wg.Add(1)
-		go scanWorker(threadData, jobs, &wg)
-	}
-
-	if mode == "cidr" {
-		for _, cidr := range cidrList {
-			startIP, endIP, _ := parseCIDR(cidr)
-			for ip := startIP; ip <= endIP; ip++ {
-				for port := portStart; port <= portEnd; port++ {
-					jobs <- ScanJob{IP: ip, Port: port}
-				}
-			}
-		}
-	} else {
-		var in *os.File
-		if mode == "masscan" {
-			in, err = os.Open(inputFile)
+			ip, err := mc.ParseIP(fields[3])
 			if err != nil {
-				log.Fatal(err)
+				return 0, 0, false
 			}
-			defer in.Close()
-		} else {
-			in = os.Stdin
+			return ip, port, true
 		}
-
-		seenJobs := make(map[uint64]bool)
-		scanner := bufio.NewScanner(in)
-		for scanner.Scan() {
-			line := strings.TrimSpace(scanner.Text())
-			if strings.HasPrefix(line, "#") {
-				continue
+	case "Discovered":
+		if len(fields) >= 6 && fields[1] == "open" && fields[2] == "port" {
+			portField := strings.SplitN(fields[3], "/", 2)[0]
+			port, err := strconv.Atoi(portField)
+			if err != nil || port < 1 || port > 65535 {
+				return 0, 0, false
 			}
-			if strings.HasPrefix(line, "open tcp ") {
-				// Format: open tcp 25565 1.1.1.1 1711234567
-				parts := strings.Split(line, " ")
-				if len(parts) >= 4 {
-					port, _ := strconv.Atoi(parts[2])
-					ipUint, err := parseIPStr(parts[3])
-					if err == nil {
-						key := (uint64(ipUint) << 16) | uint64(port)
-						if !seenJobs[key] {
-							seenJobs[key] = true
-							jobs <- ScanJob{IP: ipUint, Port: port}
-						}
-					}
-				}
-			} else if strings.HasPrefix(line, "Discovered open port ") {
-				// Format: Discovered open port 25565/tcp on 1.1.1.1
-				parts := strings.Split(line, " ")
-				if len(parts) >= 6 {
-					portStr := strings.Split(parts[3], "/")[0]
-					port, _ := strconv.Atoi(portStr)
-					ipUint, err := parseIPStr(parts[5])
-					if err == nil {
-						key := (uint64(ipUint) << 16) | uint64(port)
-						if !seenJobs[key] {
-							seenJobs[key] = true
-							jobs <- ScanJob{IP: ipUint, Port: port}
-						}
-					}
-				}
+			if fields[4] != "on" {
+				return 0, 0, false
 			}
+			ip, err := mc.ParseIP(fields[5])
+			if err != nil {
+				return 0, 0, false
+			}
+			return ip, port, true
 		}
 	}
-
-	close(jobs)
-	wg.Wait()
-	fmt.Printf("\n\n\033[32mScan complete. Total Found: %d\033[0m\n", totalFound)
-}
-
-func isValidVersionFormat(version string) bool {
-	parts := strings.Split(version, ".")
-	if len(parts) < 2 || len(parts) > 3 {
-		return false
-	}
-	for _, part := range parts {
-		if _, err := strconv.Atoi(part); err != nil {
-			return false
-		}
-	}
-	return true
+	return 0, 0, false
 }

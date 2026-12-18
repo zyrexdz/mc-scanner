@@ -1,222 +1,188 @@
 package main
 
 import (
-        "bytes"
-        "encoding/binary"
-        "encoding/json"
-        "fmt"
-        "io"
-        "net"
-        "os"
-        "strings"
-        "time"
-        "unicode/utf16"
+	"context"
+	"encoding/json"
+	"fmt"
+	"os"
+	"strconv"
+	"strings"
+	"time"
+
+	"github.com/zyrexdz/mc-scanner/internal/mc"
+)
+
+var (
+	version   = "dev"
+	commit    = "none"
+	buildDate = "unknown"
 )
 
 func main() {
-        if len(os.Args) < 2 {
-                fmt.Println("Usage: go run motd.go <ip:port>")
-                return
-        }
-        target := os.Args[1]
-        fmt.Printf("Analyzing %s...\n", target)
+	for _, a := range os.Args[1:] {
+		if a == "--version" || a == "-version" {
+			fmt.Printf("motd %s (commit %s, built %s)\n", version, commit, buildDate)
+			return
+		}
+	}
+	opts, err := parseArgs(os.Args[1:])
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "usage: %s [--timeout ms] [--json] <host[:port]>\n", os.Args[0])
+		fmt.Fprintf(os.Stderr, "error: %v\n", err)
+		os.Exit(2)
+	}
 
-        raw, err := getModern(target)
-        if err == nil && raw != "" {
-                printResult(raw, "Modern (JSON)")
-                return
-        } else if err != nil && !strings.Contains(err.Error(), "timeout") {
-                fmt.Printf("[Debug] Modern failed: %v\n", err)
-        }
+	opts.ping.MaxSample = 1000
+	opts.ping.Protocol = mc.LatestProtocol()
+	if opts.protocol > 0 {
+		opts.ping.Protocol = opts.protocol
+	}
 
-        raw, err = getLegacy16(target)
-        if err == nil && raw != "" {
-                printResult(raw, "Legacy (1.6.4)")
-                return
-        }
+	ctx, cancel := context.WithTimeout(context.Background(), opts.ping.Timeout*3)
+	defer cancel()
 
-        raw, err = getLegacyOld(target)
-        if err == nil && raw != "" {
-                printResult(raw, "Legacy (Old)")
-                return
-        }
+	result, err := mc.Ping(ctx, opts.host, opts.port, opts.ping)
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "error: all protocols failed: %v\n", err)
+		os.Exit(1)
+	}
 
-        fmt.Println("\n[!] Error: All protocols failed. The server might be offline, firewalled, or using a non-standard port.")
+	info := result.Info
+	if opts.jsonOut {
+		out, err := json.MarshalIndent(info, "", "  ")
+		if err != nil {
+			fmt.Fprintf(os.Stderr, "error: %v\n", err)
+			os.Exit(1)
+		}
+		fmt.Println(string(out))
+		return
+	}
+
+	known := "unknown"
+	if v, ok := mc.VersionForProtocol(info.Protocol); ok {
+		known = v
+	}
+	fmt.Printf("Target:    %s:%d\n", opts.host, opts.port)
+	fmt.Printf("Mode:      %s\n", result.Mode)
+	fmt.Printf("Version:   %s\n", info.VersionName)
+	fmt.Printf("Protocol:  %d (%s)\n", info.Protocol, known)
+	fmt.Printf("Software:  %s\n", info.Software)
+	fmt.Printf("Players:   %d/%d\n", info.OnlinePlayers, info.MaxPlayers)
+	if info.PlayerCount > 0 {
+		names := make([]string, 0, info.PlayerCount)
+		for _, p := range info.Players {
+			names = append(names, p.Name)
+		}
+		fmt.Printf("Sample:    %s\n", strings.Join(names, ", "))
+	}
+	fmt.Printf("MOTD:      %s\n", mc.MOTDToANSI(info.MOTD))
 }
 
-func printResult(motd string, proto string) {
-        fmt.Printf("\n--- FOUND VIA %s ---\n", proto)
-        fmt.Println(motd)
-        fmt.Println("--------------------------------------------------")
+type cliOptions struct {
+	host     string
+	port     int
+	timeout  time.Duration
+	jsonOut  bool
+	protocol int
+	ping     mc.Options
 }
 
-func getModern(target string) (string, error) {
-        conn, err := net.DialTimeout("tcp", target, 3*time.Second)
-        if err != nil { return "", err }
-        defer conn.Close()
-
-        host, portStr, _ := net.SplitHostPort(target)
-        var port uint16
-        fmt.Sscanf(portStr, "%d", &port)
-
-        packageBuf := new(bytes.Buffer)
-
-        hs := new(bytes.Buffer)
-        hs.WriteByte(0x00)
-        writeVarint(hs, 767)
-        writeString(hs, host)
-        binary.Write(hs, binary.BigEndian, port)
-        writeVarint(hs, 1)
-
-        writeVarint(packageBuf, hs.Len())
-        packageBuf.Write(hs.Bytes())
-
-        packageBuf.WriteByte(0x01)
-        packageBuf.WriteByte(0x00)
-
-        conn.SetDeadline(time.Now().Add(3 * time.Second))
-        conn.Write(packageBuf.Bytes())
-
-        length, err := readVarint(conn)
-        if err != nil { return "", err }
-
-        packetID, err := readVarint(conn)
-        if err != nil || packetID != 0x00 { return "", fmt.Errorf("invalid packet id") }
-
-        jsonLen, err := readVarint(conn)
-        if err != nil { return "", err }
-
-        jsonBytes := make([]byte, jsonLen)
-        _, err = io.ReadFull(conn, jsonBytes)
-        if err != nil {
-                return "", fmt.Errorf("readfull failed at length %d: %v", length, err)
-        }
-
-        var result map[string]interface{}
-        json.Unmarshal(jsonBytes, &result)
-        return parseComponent(result["description"]), nil
+func parseArgs(args []string) (cliOptions, error) {
+	timeout := 3 * time.Second
+	var jsonOut bool
+	var protocol int
+	var target string
+	for i := 0; i < len(args); i++ {
+		switch args[i] {
+		case "--timeout", "-timeout":
+			if i+1 >= len(args) {
+				return cliOptions{}, fmt.Errorf("--timeout needs a value")
+			}
+			ms, err := strconv.Atoi(args[i+1])
+			if err != nil || ms <= 0 {
+				return cliOptions{}, fmt.Errorf("invalid timeout %q", args[i+1])
+			}
+			timeout = time.Duration(ms) * time.Millisecond
+			i++
+		case "--json", "-json":
+			jsonOut = true
+		case "--protocol", "-protocol":
+			if i+1 >= len(args) {
+				return cliOptions{}, fmt.Errorf("--protocol needs a value")
+			}
+			n, err := strconv.Atoi(args[i+1])
+			if err != nil || n < 0 {
+				return cliOptions{}, fmt.Errorf("invalid protocol %q", args[i+1])
+			}
+			protocol = n
+			i++
+		case "-h", "--help":
+			return cliOptions{}, fmt.Errorf("-h / --help requested")
+		default:
+			if strings.HasPrefix(args[i], "-") {
+				return cliOptions{}, fmt.Errorf("unknown flag %q", args[i])
+			}
+			if target != "" {
+				return cliOptions{}, fmt.Errorf("unexpected extra argument %q", args[i])
+			}
+			target = args[i]
+		}
+	}
+	if target == "" {
+		return cliOptions{}, fmt.Errorf("missing target")
+	}
+	host, port, err := parseTarget(target)
+	if err != nil {
+		return cliOptions{}, err
+	}
+	return cliOptions{
+		host:     host,
+		port:     port,
+		timeout:  timeout,
+		jsonOut:  jsonOut,
+		protocol: protocol,
+		ping: mc.Options{
+			Timeout:   timeout,
+			MaxSample: 1000,
+		},
+	}, nil
 }
 
-func getLegacy16(target string) (string, error) {
-        conn, err := net.DialTimeout("tcp", target, 3*time.Second)
-        if err != nil { return "", err }
-        defer conn.Close()
-        conn.SetDeadline(time.Now().Add(3 * time.Second))
-
-        conn.Write([]byte{0xFE, 0x01})
-
-        resp := make([]byte, 1024)
-        n, err := conn.Read(resp)
-        if err != nil || n < 3 || resp[0] != 0xFF { return "", fmt.Errorf("not 1.6") }
-
-        return decodeUTF16(resp[3:n]), nil
-}
-
-func getLegacyOld(target string) (string, error) {
-        conn, err := net.DialTimeout("tcp", target, 3*time.Second)
-        if err != nil { return "", err }
-        defer conn.Close()
-        conn.Write([]byte{0xFE})
-
-        resp := make([]byte, 1024)
-        n, err := conn.Read(resp)
-        if err != nil || n < 3 { return "", err }
-        return decodeUTF16(resp[3:n]), nil
-}
-
-func decodeUTF16(b []byte) string {
-        utf := make([]uint16, len(b)/2)
-        for i := 0; i < len(utf); i++ {
-                utf[i] = binary.BigEndian.Uint16(b[i*2 : i*2+2])
-        }
-        res := string(utf16.Decode(utf))
-        parts := strings.Split(res, "\x00")
-        if len(parts) > 1 {
-                return parts[len(parts)-3]
-        }
-        return res
-}
-
-func parseComponent(msg interface{}) string {
-        switch v := msg.(type) {
-        case string:
-                return v
-        case map[string]interface{}:
-                var sb strings.Builder
-
-                if col, ok := v["color"].(string); ok {
-                        if strings.HasPrefix(col, "#") {
-                                sb.WriteString("{#" + col[1:] + "}")
-                        } else {
-                                sb.WriteString(colorToCode(col))
-                        }
-                }
-
-                if b, ok := v["bold"].(bool); ok && b { sb.WriteString("§l") }
-                if i, ok := v["italic"].(bool); ok && i { sb.WriteString("§o") }
-                if u, ok := v["underlined"].(bool); ok && u { sb.WriteString("§n") }
-
-                if t, ok := v["text"].(string); ok {
-                        sb.WriteString(t)
-                }
-
-                if extra, ok := v["extra"].([]interface{}); ok {
-                        for _, e := range extra {
-                                sb.WriteString(parseComponent(e))
-                        }
-                }
-                return sb.String()
-
-        case []interface{}:
-                var sb strings.Builder
-                for _, e := range v {
-                        sb.WriteString(parseComponent(e))
-                }
-                return sb.String()
-        default:
-                return ""
-        }
-}
-
-func colorToCode(color string) string {
-        codes := map[string]string{
-                "black": "§0", "dark_blue": "§1", "dark_green": "§2", "dark_aqua": "§3",
-                "dark_red": "§4", "dark_purple": "§5", "gold": "§6", "gray": "§7",
-                "dark_gray": "§8", "blue": "§9", "green": "§a", "aqua": "§b",
-                "red": "§c", "light_purple": "§d", "yellow": "§e", "white": "§f",
-                "reset": "§r",
-        }
-        if code, ok := codes[strings.ToLower(color)]; ok {
-                return code
-        }
-        return ""
-}
-
-func writeVarint(w io.Writer, value int) {
-        for {
-                temp := byte(value & 0x7F)
-                value >>= 7
-                if value != 0 { temp |= 0x80 }
-                w.Write([]byte{temp})
-                if value == 0 { break }
-        }
-}
-
-func writeString(w io.Writer, str string) {
-        writeVarint(w, len(str))
-        w.Write([]byte(str))
-}
-
-func readVarint(r io.Reader) (int, error) {
-        var value int
-        var shift int
-        b := make([]byte, 1)
-        for i := 0; i < 5; i++ {
-                _, err := r.Read(b)
-                if err != nil { return 0, err }
-                value |= int(b[0]&0x7F) << shift
-                if (b[0] & 0x80) == 0 { return value, nil }
-                shift += 7
-        }
-        return 0, fmt.Errorf("varint too long")
+func parseTarget(target string) (string, int, error) {
+	target = strings.TrimSpace(target)
+	if target == "" {
+		return "", 0, fmt.Errorf("empty target")
+	}
+	if strings.HasPrefix(target, "[") {
+		end := strings.Index(target, "]")
+		if end < 0 {
+			return "", 0, fmt.Errorf("invalid address %q", target)
+		}
+		host := target[1:end]
+		port := 25565
+		rest := target[end+1:]
+		if strings.HasPrefix(rest, ":") {
+			p, err := strconv.Atoi(rest[1:])
+			if err != nil || p < 1 || p > 65535 {
+				return "", 0, fmt.Errorf("invalid port %q", rest[1:])
+			}
+			port = p
+		} else if rest != "" {
+			return "", 0, fmt.Errorf("invalid address %q", target)
+		}
+		return host, port, nil
+	}
+	idx := strings.LastIndex(target, ":")
+	if idx < 0 {
+		return target, 25565, nil
+	}
+	host := target[:idx]
+	if host == "" {
+		return "", 0, fmt.Errorf("missing host in %q", target)
+	}
+	port, err := strconv.Atoi(target[idx+1:])
+	if err != nil || port < 1 || port > 65535 {
+		return "", 0, fmt.Errorf("invalid port %q", target[idx+1:])
+	}
+	return host, port, nil
 }
