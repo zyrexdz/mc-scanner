@@ -7,8 +7,13 @@
 /mc-scanner
 /motd
 dist/
+build/
 
 # Test output & hits
 hits.txt
 *.out
 *.test
+
+# Tool caches
+.ruff_cache/
+__pycache__/

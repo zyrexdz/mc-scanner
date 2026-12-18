@@ -19,8 +19,14 @@ builds:
       - arm64
     main: .
     binary: mc-scanner
+    flags:
+      - -trimpath
     ldflags:
-      - -s -w
+      - >-
+        -s -w
+        -X main.version={{ .Version }}
+        -X main.commit={{ .ShortCommit }}
+        -X main.buildDate={{ .Date }}
 
   - id: motd
     env:
@@ -34,15 +40,24 @@ builds:
       - arm64
     main: ./cmd/motd
     binary: motd
+    flags:
+      - -trimpath
     ldflags:
-      - -s -w
+      - >-
+        -s -w
+        -X main.version={{ .Version }}
+        -X main.commit={{ .ShortCommit }}
+        -X main.buildDate={{ .Date }}
 
 archives:
-  - name_template: >-
+  - formats:
+      - tar.gz
+    name_template: >-
       {{ .ProjectName }}_{{ .Version }}_{{ .Os }}_{{ .Arch }}
     format_overrides:
       - goos: windows
-        format: zip
+        formats:
+          - zip
     files:
       - README.md
       - LICENSE
