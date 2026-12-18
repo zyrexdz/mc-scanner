@@ -1,104 +1,221 @@
+<div align="center">
+
 # Go MC Scanner
 
-An ultra-fast Minecraft server scanner and Masscan stream processor written in Go. Scans millions of IPs, resolves server software, parses MOTDs with ANSI colors, and extracts player samples in real time.
+<strong>Blazing-fast Minecraft server scanner written in Go.</strong><br/>
+Masscan pipe support · every version from 1.0.0 to 26.4.1 · software detection · MOTD parser · player tracker · CSV output
 
-<p align="center">
-  <img src="demo.gif" alt="Go MC Scanner Demo" width="750"/>
-</p>
+[![Go](https://img.shields.io/badge/Go-1.21+-00ADD8?style=for-the-badge&logo=go&logoColor=white)](https://go.dev)
+[![License](https://img.shields.io/badge/License-MIT-green?style=for-the-badge)](LICENSE)
+[![Release](https://img.shields.io/github/v/release/zyrexdz/mc-scanner?style=for-the-badge&color=brightgreen)](https://github.com/zyrexdz/mc-scanner/releases)
+[![Stars](https://img.shields.io/github/stars/zyrexdz/mc-scanner?style=for-the-badge&color=yellow)](https://github.com/zyrexdz/mc-scanner/stargazers)
+[![Build](https://img.shields.io/github/actions/workflow/status/zyrexdz/mc-scanner/ci.yml?style=for-the-badge)](https://github.com/zyrexdz/mc-scanner/actions)
 
-## Why use this
+<img src="assets/terminal.png" alt="mc-scanner scanning Hetzner ranges" width="820"/>
 
-Standard port scanners like Masscan or ZMap can find open TCP ports at wire speed, but they do not speak the Minecraft handshake protocol. 
-
-**Go MC Scanner** hooks directly into Masscan's stdout stream or reads IP lists to ping thousands of servers concurrently. It negotiates the protocol, grabs the MOTD, checks player counts, detects server software, and looks up the hosting ISP.
-
----
-
-## Features
-
-* **Masscan Pipe Support**: Pipe live Masscan output directly into the scanner with zero disk bottlenecks (`masscan ... | ./mc-scanner pipe`).
-* **Software Detection**: Detects Paper, Spigot, Purpur, Folia, Velocity, BungeeCord, NeoForge, LexForge, Leaves, and Vanilla.
-* **MOTD & Color Parser**: Renders formatted Minecraft color codes and formatting in your terminal.
-* **Player Tracker**: Records online players, max player limits, and sample player names.
-* **ISP & ASN Lookup**: Automatically resolves server hosting providers (OVH, Hetzner, AWS, etc.).
-* **Discord Alerts**: Optional webhook notifications for discovered servers.
-* **Standalone Binary**: Zero dependencies. Compiled for Linux, Windows, and macOS.
+</div>
 
 ---
 
-## Downloads
+## Why Go MC Scanner
 
-Grab the latest compiled binary from [Releases](https://github.com/zyrexdz/mc-scanner/releases):
+Port scanners like Masscan and ZMap find open TCP ports at wire speed, but they do not speak the Minecraft protocol. **Go MC Scanner** does.
 
-* **Linux**: `mc-scanner_linux_amd64.tar.gz` (ideal for high-speed scanning on VPS / Dedicated servers)
-* **Windows**: `mc-scanner_windows_amd64.zip`
-* **macOS**: `mc-scanner_darwin_amd64.tar.gz`
+- **Plug into masscan**: pipe its output straight into the scanner, or feed it a masscan file
+- **Scan CIDR ranges**: whole subnets, port ranges, thousands of concurrent workers
+- **Detect the server software**: Paper, Spigot, Velocity, Forge, NeoForge, Fabric, Purpur, Vanilla and more
+- **Parse the MOTD**: full JSON text component support with colours, hex colours and ANSI rendering
+- **Know every version**: built-in protocol table from 1.0.0 through 26.4.1 (protocol 779)
+- **Track players**: online count, max players and sample player names
+- **Filter everything**: by version range, software type, minimum players, or MOTD keywords
+- **Get clean results**: proper quoted CSV with a header row, ready for Excel or a script
+- **Optional extras**: ISPs via ASN lookup, Discord webhook alerts, progress + ETA
 
-Or build from source:
+---
+
+## Quick start
+
+### 1. Download a binary
+
+Grab the latest release for your platform from [**Releases**](https://github.com/zyrexdz/mc-scanner/releases):
+
+| Platform | File |
+| --- | --- |
+| Linux x86_64 | `mc-scanner_vX.X.X_linux_amd64.tar.gz` |
+| Linux arm64 | `mc-scanner_vX.X.X_linux_arm64.tar.gz` |
+| Windows x86_64 | `mc-scanner_vX.X.X_windows_amd64.zip` |
+| Windows arm64 | `mc-scanner_vX.X.X_windows_arm64.zip` |
+| macOS x86_64 | `mc-scanner_vX.X.X_darwin_amd64.tar.gz` |
+| macOS arm64 | `mc-scanner_vX.X.X_darwin_arm64.tar.gz` |
+
+Every archive contains both `mc-scanner` and the `motd` inspector.
+
+### 2. Or build from source
+
 ```bash
 git clone https://github.com/zyrexdz/mc-scanner.git
 cd mc-scanner
-go build -o mc-scanner .
-go build -o motd ./cmd/motd
+./build.sh          # checks, builds for your machine, cross-compiles release archives
+```
+
+Works on Debian/Ubuntu, other Linux distros, macOS and Windows (Git Bash).  
+No Go installed? `build.sh` downloads a checksum-verified Go toolchain automatically.
+
+Other build commands:
+
+```bash
+./build.sh host     # checks + builds for this machine only
+./build.sh dist     # cross-compiles all platforms into dist/
+./build.sh check    # gofmt, go vet, tests -race, go build
+./build.sh clean    # remove build/ and dist/
 ```
 
 ---
 
-## Usage & Examples
+## Usage
 
-### 1. Live Masscan Stream (Fastest)
-Stream internet-wide open port results straight into the scanner:
-
-```bash
-masscan 0.0.0.0/0 -p 25565 --rate 1000000 --retries 2 -oL - 2>/dev/null | ./mc-scanner pipe hits.txt 4000 0 all all
+```text
+mc-scanner cidr     [flags] <cidr_file>
+mc-scanner masscan  [flags] <masscan_file>
+mc-scanner pipe     [flags]            (reads masscan output from stdin)
 ```
 
-### 2. Scan from Masscan Output File
+### Scan a CIDR range
+
 ```bash
-./mc-scanner masscan masscan_results.txt hits.txt 4000 0 all all
+echo "116.202.0.0/16" > my_cidrs.txt
+./mc-scanner cidr -p 25565 -t 20000 -o hits.csv my_cidrs.txt
 ```
 
-### 3. Direct CIDR Range Scan
-Scan specific subnets with custom port ranges:
+### Stream masscan output live (fastest)
+
 ```bash
-./mc-scanner cidr subnets.txt hits.txt 2000 25565-25575 0 all all
+masscan 0.0.0.0/0 -p 25565 --rate 1000000 --retries 2 -oL - 2>/dev/null \
+  | ./mc-scanner pipe -t 20000 -o hits.csv
 ```
 
-### 4. Single Server MOTD Inspector
-Inspect a single server's protocol and MOTD:
+### Scan a saved masscan file
+
 ```bash
-./motd play.hypixel.net:25565
+./mc-scanner masscan -t 20000 -o hits.csv masscan_output.txt
 ```
+
+### Filter what you keep
+
+```bash
+# Only Paper or Spigot servers running version 1.20 - 1.21, with at least 5 players
+./mc-scanner cidr -version 1.20-1.21 -software paper,spigot -min 5 -t 20000 -o hits.csv my_cidrs.txt
+
+# Only servers on the latest version
+./mc-scanner cidr -version latest -o hits.csv my_cidrs.txt
+
+# Only servers whose MOTD contains a keyword
+./mc-scanner cidr -keywords keywords.txt -o hits.csv my_cidrs.txt
+```
+
+### Inspect one server
+
+```bash
+./motd play.hypixel.net
+./motd --json play.hypixel.net:25565
+./motd --timeout 5000 1.2.3.4:25565
+```
+
+<img src="assets/motd.png" alt="motd inspector output" width="680"/>
 
 ---
 
-## Command Parameters
+## Flags
 
-```
-Usage (Pipe):
-  mc-scanner pipe <output_file> <threads> <min_players> <version_range> <software_types> [keyword_file]
+| Flag | Default | Description |
+| --- | --- | --- |
+| `-o file` | `hits.csv` | Output CSV file |
+| `-t n` | `200` | Concurrent workers (1-20000) |
+| `-p range` | `25565` | Port or port range, e.g. `25565` or `25565-25575` (cidr mode) |
+| `-min n` | `0` | Minimum online players |
+| `-version range` | `all` | `all`, `1.20.4`, `1.20-1.21`, `1.20-`, `-1.12.2`, `latest` |
+| `-software list` | `all` | Comma separated: `paper,spigot,velocity` or `all` |
+| `-keywords file` | none | One MOTD keyword per line (case-insensitive, `#` comments ok) |
+| `-timeout ms` | `1500` | Connection timeout (100-60000) |
+| `-protocol n` | latest | Handshake protocol number (default 779) |
+| `-hostname name` | target IP | Hostname sent in the handshake |
+| `-isp` | off | Resolve hosting ISP via Team Cymru DNS (slower) |
+| `-webhook` | off | Send Discord alerts (needs `DISCORD_WEBHOOK_URL`) |
+| `-no-progress` | off | Disable the live progress line |
+| `-list-versions` | - | Print all supported versions and protocols |
 
-Usage (Masscan File):
-  mc-scanner masscan <input_file> <output_file> <threads> <min_players> <version_range> <software_types> [keyword_file]
+Flags work before or after the input file.
 
-Usage (CIDR):
-  mc-scanner cidr <cidr_file> <output_file> <threads> <port_range> <min_players> <version_range> <software_types> [keyword_file]
-```
-
-* `threads`: Number of concurrent worker routines (e.g. `2000` to `5000`)
-* `min_players`: Minimum online players required to save to hits file (`0` for all servers)
-* `version_range`: Filter by version (e.g. `1.20.4` or `all`)
-* `software_types`: Filter by server type (e.g. `paper`, `velocity`, `spigot`, or `all`)
+**Server types:** `java`, `vanilla`, `paper`, `spigot`, `bukkit`, `purpur`, `folia`, `pufferfish`, `velocity`, `leaves`, `waterfall`, `bungeecord`, `thermos`, `neoforge`, `lexforge`, `forge`, `fabric`, `quilt`.
 
 ---
 
-## Optional Discord Webhook
+## Output
 
-Set the `DISCORD_WEBHOOK_URL` environment variable to receive embed alerts when servers are found:
+The CSV has a header row followed by one row per hit:
+
+```csv
+address,version,protocol,online,max,players,motd,software,isp
+116.202.4.27:25565,Mindestens 26.3,777,133,134,,"MINEVALE.DE  CityBuild (26.3)",LexForge,Unknown
+116.202.9.142:25565,1.7.10,5,326,800,"Serjic1337, olen1337, uliata2011",LavaCraft,Vanilla,Unknown
+```
+
+MOTDs and player lists are properly quoted, so commas, quotes and newlines never break the file.
+
+---
+
+## Performance
+
+Real world results on a **1 vCPU** VPS scanning Hetzner ranges (3.2M IPs):
+
+| Workers | Timeout | Attempts/s | CPU |
+| --- | --- | --- | --- |
+| 1,000 | 1500 ms | 667/s | ~5% |
+| 5,000 | 1500 ms | 3,573/s | ~25% |
+| 15,000 | 1500 ms | 10,135/s | ~70% |
+| 20,000 | 1500 ms | 12,274/s | 95% |
+| 20,000 | 500 ms | 14,175/s | 95% |
+
+A 5-minute Hetzner scan found **4,414 servers** (Vanilla 2154, Paper 1161, Velocity 468, LexForge 406, Purpur 90, Spigot 81) in 3.72M attempts.
+
+**Tuning tips**
+
+- Throughput scales with workers until the CPU saturates, then more workers do nothing
+- One core handles ~12-13k attempts/s; more cores scale roughly linearly
+- Raise `ulimit -n` (file descriptors) if you use more than ~1000 workers
+- A shorter `-timeout` finds faster but misses slow servers; 1500 ms is a safe default
+
+---
+
+## Discord Alerts
 
 ```bash
 export DISCORD_WEBHOOK_URL="https://discord.com/api/webhooks/..."
-./mc-scanner pipe hits.txt 4000 0 all all
+./mc-scanner pipe -webhook -t 20000 -o hits.csv
+```
+
+Alerts are rate-limited, retried on 429, and sent from a bounded queue.
+
+---
+
+## How it works
+
+1. **Input**: enumerate targets from a CIDR file, a masscan file, or stdin
+2. **Dial**: a pool of workers opens TCP connections with a timeout
+3. **Ping**: sends the modern Minecraft status request; falls back to the 1.6 legacy ping and the pre-1.4 format
+4. **Parse**: extracts version, protocol, MOTD (JSON components + colours), players, software
+5. **Filter**: applies min players, version range, software type and keyword filters
+6. **Output**: prints colourised hits and writes proper CSV rows
+
+---
+
+## Testing
+
+```bash
+go test ./...          # 55 tests, including fake modern and legacy servers
+go test -race ./...
+go vet ./...
+gofmt -l .
 ```
 
 ---
